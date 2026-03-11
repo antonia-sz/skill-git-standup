@@ -1,0 +1,467 @@
+#!/usr/bin/env python3
+"""
+Git Standup - 自动化工作日报生成器
+分析 Git 提交历史，生成结构化的工作日报
+"""
+
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+from collections import defaultdict
+from datetime import datetime, timedelta
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
+
+
+class GitCommit:
+    """表示一个 Git 提交。"""
+    
+    def __init__(self, hash: str, author: str, date: str, message: str, stats: dict = None):
+        self.hash = hash
+        self.author = author
+        self.date = date
+        self.message = message.strip()
+        self.stats = stats or {}
+        
+        # 解析提交类型
+        self.type = self._parse_type()
+        self.scope = self._parse_scope()
+        self.subject = self._parse_subject()
+        self.issue_refs = self._parse_issue_refs()
+    
+    def _parse_type(self) -> str:
+        """解析提交类型。"""
+        patterns = [
+            r'^(feat|feature)\s*[\(:\]]',
+            r'^(fix|bugfix)\s*[\(:\]]',
+            r'^(refactor)\s*[\(:\]]',
+            r'^(docs|doc)\s*[\(:\]]',
+            r'^(test|tests)\s*[\(:\]]',
+            r'^(chore|ci|build)\s*[\(:\]]',
+            r'^(style)\s*[\(:\]]',
+            r'^(perf|performance)\s*[\(:\]]',
+        ]
+        
+        lower_msg = self.message.lower()
+        for pattern in patterns:
+            match = re.match(pattern, lower_msg, re.IGNORECASE)
+            if match:
+                t = match.group(1).lower()
+                return {
+                    'feature': 'feat', 'bugfix': 'fix', 'doc': 'docs', 'test': 'tests'
+                }.get(t, t)
+        
+        return 'other'
+    
+    def _parse_scope(self) -> str:
+        """解析提交范围。"""
+        match = re.search(r'[\(\[]([^\)\]]+)[\)\]]', self.message)
+        return match.group(1) if match else ''
+    
+    def _parse_subject(self) -> str:
+        """解析提交主题。"""
+        # 移除类型和范围标记
+        msg = self.message
+        msg = re.sub(r'^(feat|fix|refactor|docs|test|chore|style|perf)[\(\[][^\)\]]*[\)\]]?:?\s*', '', msg, flags=re.IGNORECASE)
+        msg = re.sub(r'#\d+', '', msg)  # 移除 issue 引用
+        return msg.strip()
+    
+    def _parse_issue_refs(self) -> List[str]:
+        """解析 issue/PR 引用。"""
+        refs = re.findall(r'#(\d+)', self.message)
+        return refs
+    
+    @property
+    def type_emoji(self) -> str:
+        """获取类型的表情符号。"""
+        return {
+            'feat': '✨',
+            'fix': '🐛',
+            'refactor': '♻️',
+            'docs': '📝',
+            'tests': '✅',
+            'chore': '🔧',
+            'style': '💄',
+            'perf': '⚡',
+            'other': '📌'
+        }.get(self.type, '📌')
+    
+    @property
+    def type_name(self) -> str:
+        """获取类型的中文名称。"""
+        return {
+            'feat': '新功能',
+            'fix': '修复',
+            'refactor': '重构',
+            'docs': '文档',
+            'tests': '测试',
+            'chore': '杂项',
+            'style': '格式',
+            'perf': '性能',
+            'other': '其他'
+        }.get(self.type, '其他')
+
+
+class GitRepository:
+    """Git 仓库操作类。"""
+    
+    def __init__(self, path: Path):
+        self.path = path
+        self.name = path.name
+        if not self._is_git_repo():
+            raise ValueError(f"不是有效的 Git 仓库: {path}")
+    
+    def _is_git_repo(self) -> bool:
+        """检查是否为 Git 仓库。"""
+        git_dir = self.path / '.git'
+        return git_dir.exists() or (self.path / '.git' / 'HEAD').exists()
+    
+    def _run_git(self, args: List[str]) -> str:
+        """运行 Git 命令。"""
+        result = subprocess.run(
+            ['git', '-C', str(self.path)] + args,
+            capture_output=True,
+            text=True
+        )
+        if result.returncode != 0:
+            raise RuntimeError(f"Git 命令失败: {result.stderr}")
+        return result.stdout
+    
+    def get_commits(self, since: str = None, until: str = None, author: str = None) -> List[GitCommit]:
+        """获取提交列表。"""
+        # 构建 git log 命令
+        format_str = '%H|%an|%ad|%s'
+        cmd = ['log', f'--pretty=format:{format_str}', '--date=short']
+        
+        if since:
+            cmd.extend(['--since', since])
+        if until:
+            cmd.extend(['--until', until])
+        if author:
+            cmd.extend(['--author', author])
+        
+        cmd.append('--no-merges')  # 排除合并提交
+        
+        output = self._run_git(cmd)
+        
+        commits = []
+        for line in output.strip().split('\n'):
+            if not line:
+                continue
+            parts = line.split('|', 3)
+            if len(parts) >= 4:
+                commits.append(GitCommit(
+                    hash=parts[0],
+                    author=parts[1],
+                    date=parts[2],
+                    message=parts[3]
+                ))
+        
+        return commits
+    
+    def get_stats(self, commit_hash: str) -> dict:
+        """获取提交的统计信息。"""
+        try:
+            output = self._run_git(['show', '--stat', '--format=', commit_hash])
+            lines = output.strip().split('\n')
+            
+            # 解析最后统计行
+            if lines:
+                last_line = lines[-1]
+                match = re.search(r'(\d+) files? changed(?:, (\d+) insertions?\(\+\))?(?:, (\d+) deletions?\(-\))?', last_line)
+                if match:
+                    return {
+                        'files': int(match.group(1) or 0),
+                        'insertions': int(match.group(2) or 0),
+                        'deletions': int(match.group(3) or 0)
+                    }
+        except:
+            pass
+        return {'files': 0, 'insertions': 0, 'deletions': 0}
+
+
+class StandupReport:
+    """工作日报生成器。"""
+    
+    def __init__(self, repos: List[GitRepository], since: str, until: str, author: str = None):
+        self.repos = repos
+        self.since = since
+        self.until = until
+        self.author = author
+        self.commits_by_repo: Dict[str, List[GitCommit]] = {}
+        self._collect_commits()
+    
+    def _collect_commits(self):
+        """收集所有提交。"""
+        for repo in self.repos:
+            commits = repo.get_commits(self.since, self.until, self.author)
+            self.commits_by_repo[repo.name] = commits
+    
+    def get_all_commits(self) -> List[GitCommit]:
+        """获取所有提交。"""
+        all_commits = []
+        for commits in self.commits_by_repo.values():
+            all_commits.extend(commits)
+        return sorted(all_commits, key=lambda c: c.date, reverse=True)
+    
+    def get_stats(self) -> dict:
+        """获取统计信息。"""
+        all_commits = self.get_all_commits()
+        
+        by_type = defaultdict(list)
+        for commit in all_commits:
+            by_type[commit.type].append(commit)
+        
+        return {
+            'total_commits': len(all_commits),
+            'repos_count': len([r for r, c in self.commits_by_repo.items() if c]),
+            'by_type': dict(by_type),
+            'dates': sorted(set(c.date for c in all_commits), reverse=True)
+        }
+    
+    def generate_markdown(self, group_by: str = 'type') -> str:
+        """生成 Markdown 格式的日报。"""
+        lines = []
+        
+        # 标题
+        if self.since == self.until:
+            lines.append(f"# 工作日报 - {self.since}")
+        else:
+            lines.append(f"# 工作报告 - {self.since} 至 {self.until}")
+        lines.append("")
+        
+        # 作者信息
+        if self.author:
+            lines.append(f"**作者:** {self.author}")
+            lines.append("")
+        
+        stats = self.get_stats()
+        
+        if stats['total_commits'] == 0:
+            lines.append("📭 该时间段内没有提交记录。")
+            return "\n".join(lines)
+        
+        # 按分组方式生成
+        if group_by == 'repo':
+            lines.extend(self._generate_by_repo())
+        elif group_by == 'date':
+            lines.extend(self._generate_by_date())
+        else:  # type
+            lines.extend(self._generate_by_type())
+        
+        # 统计汇总
+        lines.append("## 📊 统计")
+        lines.append("")
+        lines.append(f"- **提交次数:** {stats['total_commits']}")
+        lines.append(f"- **涉及项目:** {stats['repos_count']} 个")
+        lines.append("")
+        lines.append("**按类型分布:**")
+        for commit_type, commits in sorted(stats['by_type'].items(), key=lambda x: -len(x[1])):
+            emoji = commits[0].type_emoji if commits else '📌'
+            lines.append(f"- {emoji} {commits[0].type_name if commits else commit_type}: {len(commits)}")
+        
+        return "\n".join(lines)
+    
+    def _generate_by_type(self) -> List[str]:
+        """按类型分组生成。"""
+        lines = []
+        all_commits = self.get_all_commits()
+        
+        by_type = defaultdict(list)
+        for commit in all_commits:
+            by_type[commit.type].append(commit)
+        
+        for commit_type in ['feat', 'fix', 'refactor', 'docs', 'tests', 'perf', 'style', 'chore', 'other']:
+            if commit_type not in by_type:
+                continue
+            
+            commits = by_type[commit_type]
+            emoji = commits[0].type_emoji
+            type_name = commits[0].type_name
+            
+            lines.append(f"## {emoji} {type_name}")
+            lines.append("")
+            
+            for commit in commits:
+                issue_str = f" (#{', #'.join(commit.issue_refs)})" if commit.issue_refs else ""
+                lines.append(f"- {commit.subject}{issue_str}")
+                lines.append(f"  - `{commit.hash[:7]}` {commit.date} @ {commit.author}")
+            
+            lines.append("")
+        
+        return lines
+    
+    def _generate_by_repo(self) -> List[str]:
+        """按仓库分组生成。"""
+        lines = []
+        
+        for repo_name, commits in self.commits_by_repo.items():
+            if not commits:
+                continue
+            
+            lines.append(f"## 📁 {repo_name}")
+            lines.append("")
+            
+            # 按类型分组
+            by_type = defaultdict(list)
+            for commit in commits:
+                by_type[commit.type].append(commit)
+            
+            for commit_type, type_commits in sorted(by_type.items(), key=lambda x: -len(x[1])):
+                emoji = type_commits[0].type_emoji
+                type_name = type_commits[0].type_name
+                lines.append(f"### {emoji} {type_name}")
+                for commit in type_commits:
+                    issue_str = f" (#{', #'.join(commit.issue_refs)})" if commit.issue_refs else ""
+                    lines.append(f"- {commit.subject}{issue_str}")
+                lines.append("")
+        
+        return lines
+    
+    def _generate_by_date(self) -> List[str]:
+        """按日期分组生成。"""
+        lines = []
+        all_commits = self.get_all_commits()
+        
+        by_date = defaultdict(list)
+        for commit in all_commits:
+            by_date[commit.date].append(commit)
+        
+        for date in sorted(by_date.keys(), reverse=True):
+            commits = by_date[date]
+            lines.append(f"## 📅 {date}")
+            lines.append("")
+            
+            for commit in commits:
+                emoji = commit.type_emoji
+                issue_str = f" (#{', #'.join(commit.issue_refs)})" if commit.issue_refs else ""
+                lines.append(f"- {emoji} [{commit.scope}] {commit.subject}{issue_str}")
+            
+            lines.append("")
+        
+        return lines
+    
+    def generate_json(self) -> str:
+        """生成 JSON 格式的报告。"""
+        all_commits = self.get_all_commits()
+        
+        data = {
+            'since': self.since,
+            'until': self.until,
+            'author': self.author,
+            'stats': self.get_stats(),
+            'commits': [
+                {
+                    'hash': c.hash,
+                    'author': c.author,
+                    'date': c.date,
+                    'message': c.message,
+                    'type': c.type,
+                    'type_name': c.type_name,
+                    'subject': c.subject,
+                    'scope': c.scope,
+                    'issue_refs': c.issue_refs
+                }
+                for c in all_commits
+            ]
+        }
+        
+        return json.dumps(data, indent=2, ensure_ascii=False)
+
+
+def parse_date(date_str: str) -> str:
+    """解析日期字符串。"""
+    if date_str.lower() in ['today', 'now']:
+        return datetime.now().strftime('%Y-%m-%d')
+    if date_str.lower() == 'yesterday':
+        return (datetime.now() - timedelta(days=1)).strftime('%Y-%m-%d')
+    
+    # 尝试多种格式
+    formats = ['%Y-%m-%d', '%Y/%m/%d', '%m-%d', '%m/%d']
+    for fmt in formats:
+        try:
+            parsed = datetime.strptime(date_str, fmt)
+            if fmt in ['%m-%d', '%m/%d']:
+                parsed = parsed.replace(year=datetime.now().year)
+            return parsed.strftime('%Y-%m-%d')
+        except ValueError:
+            continue
+    
+    return date_str  # 返回原值，让 Git 解析
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description='Git Standup - 自动化工作日报生成器',
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""
+示例:
+  daily-standup                              # 生成今日日报
+  daily-standup --date 2026-03-10           # 指定日期
+  daily-standup --since "1 week ago"        # 生成周报
+  daily-standup --author username           # 指定作者
+  daily-standup --repos /path/to/repo1,/path/to/repo2
+  daily-standup -o report.md                # 保存到文件
+"""
+    )
+    parser.add_argument('--date', help='指定日期 (YYYY-MM-DD，默认今天)')
+    parser.add_argument('--since', help='起始时间')
+    parser.add_argument('--until', help='结束时间')
+    parser.add_argument('--author', help='按作者筛选')
+    parser.add_argument('--repos', help='多个仓库路径（逗号分隔）')
+    parser.add_argument('--format', choices=['markdown', 'json'], default='markdown',
+                        help='输出格式')
+    parser.add_argument('--group-by', choices=['repo', 'type', 'date'], default='type',
+                        help='分组方式')
+    parser.add_argument('-o', '--output', help='输出文件路径')
+    
+    args = parser.parse_args()
+    
+    # 确定日期范围
+    if args.date:
+        since = until = parse_date(args.date)
+    elif args.since or args.until:
+        since = args.since or '1970-01-01'
+        until = args.until or 'now'
+    else:
+        since = until = datetime.now().strftime('%Y-%m-%d')
+    
+    # 确定仓库列表
+    repos = []
+    if args.repos:
+        repo_paths = [Path(p.strip()) for p in args.repos.split(',')]
+    else:
+        repo_paths = [Path.cwd()]
+    
+    for repo_path in repo_paths:
+        try:
+            repos.append(GitRepository(repo_path))
+        except ValueError as e:
+            print(f"⚠️  警告: {e}", file=sys.stderr)
+    
+    if not repos:
+        print("❌ 错误: 未找到有效的 Git 仓库", file=sys.stderr)
+        sys.exit(1)
+    
+    # 生成报告
+    report = StandupReport(repos, since, until, args.author)
+    
+    if args.format == 'json':
+        output = report.generate_json()
+    else:
+        output = report.generate_markdown(args.group_by)
+    
+    # 输出
+    if args.output:
+        output_path = Path(args.output)
+        output_path.write_text(output, encoding='utf-8')
+        print(f"💾 报告已保存到: {output_path}")
+    else:
+        print(output)
+
+
+if __name__ == '__main__':
+    main()
